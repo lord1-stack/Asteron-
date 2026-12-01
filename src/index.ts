@@ -22,6 +22,34 @@ function constantTimeEqual(a: string, b: string): boolean {
   return mismatch === 0;
 }
 
+async function readBodyLimited(request: Request): Promise<string | null> {
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_BODY_BYTES) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+
 async function handleChat(request: Request, env: Env): Promise<Response> {
   if (env.PROVIDERS_ENABLED !== "true") {
     return json({ error: "Provider access is disabled by default." }, 503);
@@ -36,10 +64,8 @@ async function handleChat(request: Request, env: Env): Promise<Response> {
   const declaredLength = Number(request.headers.get("content-length") || "0");
   if (declaredLength > MAX_BODY_BYTES) return json({ error: "Request too large" }, 413);
 
-  const raw = await request.text();
-  if (new TextEncoder().encode(raw).byteLength > MAX_BODY_BYTES) {
-    return json({ error: "Request too large" }, 413);
-  }
+  const raw = await readBodyLimited(request);
+  if (raw === null) return json({ error: "Request too large" }, 413);
 
   let body: { provider?: string; prompt?: string; max_tokens?: number };
   try {
@@ -62,16 +88,19 @@ async function handleChat(request: Request, env: Env): Promise<Response> {
     return json({ error: "max_tokens must be between 1 and 512" }, 400);
   }
 
-  // No fallback, retry, or alternate provider routing: any quota/rate-limit
-  // response is returned as a stop condition.
+  // No fallback, retry, or alternate provider routing. Quota and billing
+  // responses stop the request rather than switching to another provider.
   if (provider === "gemini") {
     if (!env.GEMINI_API_KEY || !env.GEMINI_MODEL) {
       return json({ error: "Gemini is not configured" }, 503);
     }
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL)}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(env.GEMINI_MODEL)}:generateContent`;
     const upstream = await fetch(url, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-goog-api-key": env.GEMINI_API_KEY
+      },
       body: JSON.stringify({
         contents: [{ parts: [{ text: prompt }] }],
         generationConfig: { maxOutputTokens: maxTokens }
