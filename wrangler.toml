@@ -1,0 +1,8 @@
+name = "asteron-ai-gateway"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+
+# Deliberately no paid bindings, databases, durable objects, queues,
+# analytics engines, custom domains, or production environment.
+# Keep provider secrets unset until the Founder separately approves
+# a free-tier-only test and verifies the provider account's billing state.
